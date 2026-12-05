@@ -216,9 +216,11 @@ with tab1:
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
         with st.expander("RAG пайдаланған УМКД үзінділері"):
+            st.caption('Сәйкестік — мәтіндік ұқсастық көрсеткіші, дұрыстық пайызы емес. Блоктар силлабус бөлімдері мен мазмұн әртүрлілігін ескеріп таңдалады.')
             for index, source in enumerate(result["sources"], 1):
-                st.markdown(f"**{index}. {source['source']} · бөлік {source['chunk_no']} · сәйкестік {source['score']:.3f} · {source.get('section', '')}**")
-                st.write(source["content"][:700])
+                reference = f"{len(source['chunk_nos'])} бөліктен жиналған" if source.get('chunk_nos') else f"бөлік {source['chunk_no']}"
+                st.markdown(f"**{index}. {source['source']} · {reference} · сәйкестік {source['score']:.3f} · {source.get('section', '')}**")
+                st.write(source["content"])
 
 with tab_docs:
     @st.fragment(run_every=10.0)

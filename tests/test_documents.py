@@ -185,3 +185,46 @@ def test_pdf_cleanup_and_chunks_keep_educational_headings():
     assert any(x.startswith('Пәннің мақсаты') for x in result)
     assert any(x.startswith('Бағалау саясаты') for x in result)
     assert retrieve('test', [{'source':'empty','chunk_no':1,'content':'...'}]) == []
+
+
+def test_cvss_glossary_is_not_student_assessment():
+    corpus = [{'source': 'umkd', 'chunk_no': 421, 'content':
+               'Глоссарий CVSS осалдық ауырлығын бағалау жүйесі. Патч осалдықты түзетеді.'}]
+    result = retrieve('Киберқауіпсіздік бағалау силлабус', corpus)
+    assert result
+    assert all('Бағалау' not in item['sections'] for item in result)
+
+
+def test_lecture_outline_preserves_all_titles_and_provenance():
+    corpus = [{'source':'umkd', 'chunk_no':i * 10, 'content':
+               f'Дәріс No{i} Тақырыбы: Киберқауіпсіздік тақырыбы {i} Сағат саны:1 Дәріс тезисі.'}
+              for i in range(1, 16)]
+    corpus.append({'source':'umkd', 'chunk_no':999, 'content':
+                   ' '.join(f'{i}. Криптография және қауіпсіздік' for i in range(1, 21))})
+    result = retrieve('Киберқауіпсіздік криптография силлабус', corpus, top_k=2)
+    outline = next(item for item in result if item['section'] == 'Дәріс тақырыптары')
+    assert len(outline['lecture_topics']) == 15
+    assert outline['chunk_nos'] == list(range(10, 151, 10))
+    assert 'Тақырыптық жоспар' not in outline['sections']
+    assert outline['lecture_topics'][-1]['title'] == 'Киберқауіпсіздік тақырыбы 15'
+
+
+def test_fallback_does_not_invent_grades_or_calendar(monkeypatch):
+    from rag import secure_generate
+    monkeypatch.setenv('GEMINI_API_KEY', '')
+    corpus = [{'source':'umkd', 'chunk_no':1, 'content':
+               'Глоссарий CVSS осалдық ауырлығын бағалау жүйесі. Криптография деректерді қорғайды.'}]
+    result = secure_generate('Киберқауіпсіздік', '15 апталық силлабус', corpus)
+    assert not result['blocked']
+    assert 'Бағалау' in result['missing_sections']
+    assert '## Бағалау\nУМКД үзінділерінде көрсетілмеген.' in result['answer']
+    assert '8-апта: аралық бақылау' not in result['answer']
+
+
+def test_self_study_schedule_is_not_official_lecture_plan():
+    corpus = [{'source':'umkd', 'chunk_no':600, 'content':
+               '1. Криптография Жазбаша және ауызша, мәнжазба 1 апта 2 апта'}]
+    result = retrieve('Криптография силлабус', corpus)
+    assert result[0]['section'] == 'Өзіндік жұмыс кестесі'
+    assert result[0]['chunk_nos'] == [600]
+    assert 'Тақырыптық жоспар' not in result[0]['sections']
