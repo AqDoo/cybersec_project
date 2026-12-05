@@ -49,6 +49,12 @@ def init_db():
           reviewed_by TEXT,
           reviewed_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS account_limits(
+          username TEXT NOT NULL, bucket TEXT NOT NULL,
+          failures INTEGER NOT NULL DEFAULT 0,
+          until_ts REAL NOT NULL DEFAULT 0,
+          PRIMARY KEY(username,bucket)
+        );
         """)
         # Backward-compatible migration for older project databases.
         existing = {row[1] for row in con.execute("PRAGMA table_info(quarantine)")}
@@ -61,6 +67,8 @@ def init_db():
         for column, definition in migrations.items():
             if column not in existing:
                 con.execute(f"ALTER TABLE quarantine ADD COLUMN {column} {definition}")
+        # Complete cleanup for documents reviewed by older app versions.
+        con.execute("UPDATE quarantine SET content='',file_data=NULL,analysis_json='{}' WHERE status IN ('APPROVED','REJECTED') AND (file_data IS NOT NULL OR content!='')")
         if not con.execute("SELECT 1 FROM users WHERE username='admin'").fetchone():
             con.execute("INSERT INTO users VALUES(?,?,?)", ("admin", hash_password("Admin123!"), "admin"))
             con.execute("INSERT INTO users VALUES(?,?,?)", ("teacher", hash_password("Teacher123!"), "teacher"))
@@ -153,12 +161,58 @@ def review_quarantine(item_id: int, decision: str, reviewer: str) -> dict | None
         raise ValueError("Қате шешім")
     now = datetime.now(timezone.utc).isoformat()
     with connect() as con:
+        con.execute('BEGIN IMMEDIATE')
+        actor = con.execute('SELECT role FROM users WHERE username=?', (reviewer,)).fetchone()
+        if not actor or actor['role'] != 'admin':
+            raise PermissionError('Карантин шешімін тек Admin қабылдайды.')
         row = con.execute("SELECT * FROM quarantine WHERE id=? AND status='PENDING'", (item_id,)).fetchone()
         if not row:
             return None
+        if decision == 'APPROVED':
+            from rag import chunks
+            from security import redact_pii, redact_secrets
+            items = chunks(redact_secrets(redact_pii(row['content'])))
+            if not items:
+                raise ValueError('Құжатта индекстеуге жарамды мәтін жоқ.')
+            con.execute('DELETE FROM knowledge_chunks WHERE source=?', (row['source'],))
+            con.executemany(
+                'INSERT INTO knowledge_chunks(source,chunk_no,content,created_at) VALUES(?,?,?,?)',
+                [(row['source'], n, text, now) for n, text in enumerate(items, 1)],
+            )
         con.execute(
-            "UPDATE quarantine SET status=?,reviewed_by=?,reviewed_at=?,content='' WHERE id=?",
+            "UPDATE quarantine SET status=?,reviewed_by=?,reviewed_at=?,content='',file_data=NULL,analysis_json='{}' WHERE id=?",
             (decision, reviewer, now, item_id),
         )
-        return dict(row)
+        result = {'id': row['id'], 'source': row['source']}
+        if decision == 'APPROVED':
+            result['chunks'] = len(items)
+        return result
+
+
+def login_status(username: str, now: float) -> int:
+    with connect() as con:
+        row = con.execute("SELECT until_ts FROM account_limits WHERE username=? AND bucket='login'", (username,)).fetchone()
+    return max(0, int(row['until_ts'] - now) + 1) if row and row['until_ts'] > now else 0
+
+
+def record_login(username: str, success: bool, now: float):
+    with connect() as con:
+        con.execute('BEGIN IMMEDIATE')
+        row = con.execute("SELECT * FROM account_limits WHERE username=? AND bucket='login'", (username,)).fetchone()
+        failures = 0 if success else ((row['failures'] if row and not row['until_ts'] else 0) + 1)
+        until = now + 30 if failures >= 5 else 0
+        if until:
+            failures = 0
+        con.execute("INSERT OR REPLACE INTO account_limits VALUES(?,'login',?,?)", (username, failures, until))
+
+
+def reserve_generation(username: str, now: float, seconds: int = 15) -> int:
+    with connect() as con:
+        con.execute('BEGIN IMMEDIATE')
+        row = con.execute("SELECT until_ts FROM account_limits WHERE username=? AND bucket='generate'", (username,)).fetchone()
+        if row and row['until_ts'] > now:
+            return int(row['until_ts'] - now) + 1
+        con.execute("INSERT OR REPLACE INTO account_limits VALUES(?,'generate',0,?)", (username, now + seconds))
+    return 0
+
 
