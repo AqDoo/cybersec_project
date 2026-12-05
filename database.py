@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import os
 from datetime import datetime, timezone
 from pathlib import Path
+from dotenv import load_dotenv
 from security import hash_password, verify_password
 
-DB_PATH = Path("data/security.db")
+load_dotenv()
+DB_PATH = Path(os.getenv('DATABASE_PATH', 'data/security.db'))
 
 
 def connect():
@@ -55,6 +58,21 @@ def init_db():
           until_ts REAL NOT NULL DEFAULT 0,
           PRIMARY KEY(username,bucket)
         );
+        CREATE TABLE IF NOT EXISTS documents(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source TEXT NOT NULL,
+          uploaded_by TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          reviewed_at TEXT,
+          reviewed_by TEXT,
+          review_comment TEXT NOT NULL DEFAULT '',
+          quarantine_id INTEGER UNIQUE,
+          storage_key TEXT UNIQUE,
+          chunks_count INTEGER NOT NULL DEFAULT 0,
+          risk_score INTEGER NOT NULL DEFAULT 0,
+          risk_level TEXT NOT NULL DEFAULT 'LOW'
+        );
         """)
         # Backward-compatible migration for older project databases.
         existing = {row[1] for row in con.execute("PRAGMA table_info(quarantine)")}
@@ -67,6 +85,15 @@ def init_db():
         for column, definition in migrations.items():
             if column not in existing:
                 con.execute(f"ALTER TABLE quarantine ADD COLUMN {column} {definition}")
+        columns = {row[1] for row in con.execute('PRAGMA table_info(quarantine)')}
+        if 'review_comment' not in columns:
+            con.execute("ALTER TABLE quarantine ADD COLUMN review_comment TEXT NOT NULL DEFAULT ''")
+        # Preserve the original uploader and review outcome of old quarantine entries.
+        con.execute('''INSERT OR IGNORE INTO documents(
+            source,uploaded_by,status,created_at,reviewed_at,reviewed_by,
+            review_comment,quarantine_id,risk_score,risk_level)
+            SELECT source,uploaded_by,status,created_at,reviewed_at,reviewed_by,
+                   review_comment,id,risk_score,risk_level FROM quarantine''')
         # Complete cleanup for documents reviewed by older app versions.
         con.execute("UPDATE quarantine SET content='',file_data=NULL,analysis_json='{}' WHERE status IN ('APPROVED','REJECTED') AND (file_data IS NOT NULL OR content!='')")
         if not con.execute("SELECT 1 FROM users WHERE username='admin'").fetchone():
@@ -107,7 +134,9 @@ def save_chunks(source: str, items: list[str]) -> int:
 def load_chunks() -> list[dict]:
     with connect() as con:
         return [dict(row) for row in con.execute(
-            "SELECT source,chunk_no,content FROM knowledge_chunks ORDER BY source,chunk_no"
+            '''SELECT COALESCE(d.source,k.source) source,k.chunk_no,k.content,d.id document_id
+               FROM knowledge_chunks k LEFT JOIN documents d ON d.storage_key=k.source
+               ORDER BY k.source,k.chunk_no'''
         )]
 
 
@@ -126,6 +155,9 @@ def quarantine_document(source: str, content: str, analysis: dict, username: str
     now = datetime.now(timezone.utc).isoformat()
     digest = hashlib.sha256(file_data or b"").hexdigest()
     with connect() as con:
+        actor = con.execute('SELECT role FROM users WHERE username=?', (username,)).fetchone()
+        if not actor or actor['role'] not in {'admin', 'teacher'}:
+            raise PermissionError('Құжат жүктеуге құқық жеткіліксіз.')
         cursor = con.execute(
             """INSERT INTO quarantine(source,content,risk_score,risk_level,reasons,uploaded_by,created_at,
                                       analysis_json,file_data,mime_type,sha256)
@@ -134,7 +166,12 @@ def quarantine_document(source: str, content: str, analysis: dict, username: str
              json.dumps(analysis["reasons"], ensure_ascii=False), username, now,
              json.dumps(analysis, ensure_ascii=False), file_data, mime_type, digest),
         )
-        return int(cursor.lastrowid)
+        item_id = int(cursor.lastrowid)
+        con.execute('''INSERT INTO documents(
+            source,uploaded_by,status,created_at,quarantine_id,risk_score,risk_level)
+            VALUES(?,?,'PENDING',?,?,?,?)''',
+            (source, username, now, item_id, analysis['score'], analysis['level']))
+        return item_id
 
 
 def pending_quarantine() -> list[dict]:
@@ -156,10 +193,13 @@ def quarantine_file(item_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def review_quarantine(item_id: int, decision: str, reviewer: str) -> dict | None:
+def review_quarantine(item_id: int, decision: str, reviewer: str,
+                      comment: str = '') -> dict | None:
     if decision not in {"APPROVED", "REJECTED"}:
         raise ValueError("Қате шешім")
     now = datetime.now(timezone.utc).isoformat()
+    from security import redact_pii, redact_secrets
+    comment = redact_secrets(redact_pii(comment.strip()))[:1000]
     with connect() as con:
         con.execute('BEGIN IMMEDIATE')
         actor = con.execute('SELECT role FROM users WHERE username=?', (reviewer,)).fetchone()
@@ -168,21 +208,31 @@ def review_quarantine(item_id: int, decision: str, reviewer: str) -> dict | None
         row = con.execute("SELECT * FROM quarantine WHERE id=? AND status='PENDING'", (item_id,)).fetchone()
         if not row:
             return None
+        con.execute('''INSERT OR IGNORE INTO documents(
+            source,uploaded_by,status,created_at,quarantine_id,risk_score,risk_level)
+            VALUES(?,?,'PENDING',?,?,?,?)''',
+            (row['source'],row['uploaded_by'],row['created_at'],item_id,row['risk_score'],row['risk_level']))
+        doc = con.execute('SELECT * FROM documents WHERE quarantine_id=?', (item_id,)).fetchone()
+        storage_key = doc['storage_key'] or f"document:{doc['id']}"
         if decision == 'APPROVED':
             from rag import chunks
             from security import redact_pii, redact_secrets
             items = chunks(redact_secrets(redact_pii(row['content'])))
             if not items:
                 raise ValueError('Құжатта индекстеуге жарамды мәтін жоқ.')
-            con.execute('DELETE FROM knowledge_chunks WHERE source=?', (row['source'],))
+            con.execute('DELETE FROM knowledge_chunks WHERE source=?', (storage_key,))
             con.executemany(
                 'INSERT INTO knowledge_chunks(source,chunk_no,content,created_at) VALUES(?,?,?,?)',
-                [(row['source'], n, text, now) for n, text in enumerate(items, 1)],
+                [(storage_key, n, text, now) for n, text in enumerate(items, 1)],
             )
         con.execute(
-            "UPDATE quarantine SET status=?,reviewed_by=?,reviewed_at=?,content='',file_data=NULL,analysis_json='{}' WHERE id=?",
-            (decision, reviewer, now, item_id),
+            "UPDATE quarantine SET status=?,reviewed_by=?,reviewed_at=?,review_comment=?,content='',file_data=NULL,analysis_json='{}' WHERE id=?",
+            (decision, reviewer, now, comment, item_id),
         )
+        con.execute('''UPDATE documents SET status=?,reviewed_by=?,reviewed_at=?,
+            review_comment=?,storage_key=?,chunks_count=? WHERE id=?''',
+            (decision, reviewer, now, comment, storage_key,
+             len(items) if decision == 'APPROVED' else 0, doc['id']))
         result = {'id': row['id'], 'source': row['source']}
         if decision == 'APPROVED':
             result['chunks'] = len(items)
@@ -214,5 +264,63 @@ def reserve_generation(username: str, now: float, seconds: int = 15) -> int:
             return int(row['until_ts'] - now) + 1
         con.execute("INSERT OR REPLACE INTO account_limits VALUES(?,'generate',0,?)", (username, now + seconds))
     return 0
+
+
+def index_document(source: str, text: str, analysis: dict, username: str) -> dict:
+    """Register a normal upload and its index as one transaction and one version."""
+    from rag import chunks
+    from security import redact_pii, redact_secrets
+    if analysis.get('level') != 'LOW':
+        raise ValueError('Күмәнді құжат алдымен карантинде тексерілуі тиіс.')
+    items = chunks(redact_secrets(redact_pii(text)))
+    if not items:
+        raise ValueError('Құжатта индекстеуге жарамды мәтін жоқ.')
+    now = datetime.now(timezone.utc).isoformat()
+    with connect() as con:
+        con.execute('BEGIN IMMEDIATE')
+        actor = con.execute('SELECT role FROM users WHERE username=?', (username,)).fetchone()
+        if not actor or actor['role'] not in {'admin', 'teacher'}:
+            raise PermissionError('Құжат жүктеуге құқық жеткіліксіз.')
+        cursor = con.execute('''INSERT INTO documents(
+            source,uploaded_by,status,created_at,chunks_count,risk_score,risk_level)
+            VALUES(?,?,'INDEXED',?,?,?,?)''',
+            (source, username, now, len(items), analysis['score'], analysis['level']))
+        doc_id = cursor.lastrowid
+        key = f'document:{doc_id}'
+        con.execute('UPDATE documents SET storage_key=? WHERE id=?', (key, doc_id))
+        con.executemany('INSERT INTO knowledge_chunks(source,chunk_no,content,created_at) VALUES(?,?,?,?)',
+                        [(key, n, item, now) for n, item in enumerate(items, 1)])
+    return {'id': doc_id, 'chunks': len(items)}
+
+
+def my_documents(username: str) -> list[dict]:
+    with connect() as con:
+        return [dict(row) for row in con.execute(
+            'SELECT * FROM documents WHERE uploaded_by=? ORDER BY id DESC', (username,))]
+
+
+def available_documents(username: str) -> list[dict]:
+    with connect() as con:
+        actor = con.execute('SELECT role FROM users WHERE username=?', (username,)).fetchone()
+        if not actor or actor['role'] not in {'admin', 'teacher'}:
+            return []
+        return [dict(row) for row in con.execute('''SELECT * FROM documents
+            WHERE status IN ('APPROVED','INDEXED') AND storage_key IS NOT NULL
+            AND (?='admin' OR uploaded_by=?) ORDER BY id DESC''', (actor['role'],username))]
+
+
+def load_chunks_for_user(username: str, document_id: int | None = None) -> list[dict]:
+    """New uploads are owner scoped. Legacy unmapped chunks remain shared for compatibility."""
+    with connect() as con:
+        actor = con.execute('SELECT role FROM users WHERE username=?', (username,)).fetchone()
+        if not actor or actor['role'] not in {'admin', 'teacher'}:
+            return []
+        return [dict(row) for row in con.execute('''
+            SELECT COALESCE(d.source,k.source) source,k.chunk_no,k.content,d.id document_id
+            FROM knowledge_chunks k LEFT JOIN documents d ON d.storage_key=k.source
+            WHERE (?='admin' OR d.uploaded_by=? OR d.id IS NULL)
+              AND (d.id IS NULL OR d.status IN ('APPROVED','INDEXED'))
+              AND (? IS NULL OR d.id=?) ORDER BY k.source,k.chunk_no''',
+            (actor['role'], username, document_id, document_id))]
 
 
