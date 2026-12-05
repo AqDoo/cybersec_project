@@ -6,6 +6,8 @@ import html
 import re
 import secrets
 import unicodedata
+import io
+import zipfile
 from pathlib import Path
 
 ALLOWED_EXTENSIONS = {".txt", ".pdf", ".docx"}
@@ -68,6 +70,17 @@ def validate_upload(name: str, size: int, content: bytes, max_mb: int = 5) -> tu
     signatures = {".pdf": b"%PDF", ".docx": b"PK"}
     if suffix in signatures and not content.startswith(signatures[suffix]):
         return False, "Файл кеңейтімі мен нақты форматы сәйкес емес."
+    if suffix == '.txt' and not content.strip():
+        return False, 'Файлда мәтін жоқ.'
+    if suffix == '.docx':
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                if 'word/document.xml' not in archive.namelist():
+                    return False, 'Файл DOCX құжаты емес.'
+                if sum(item.file_size for item in archive.infolist()) > 100 * 1024 * 1024:
+                    return False, 'Құжаттың ашылған көлемі тым үлкен.'
+        except zipfile.BadZipFile:
+            return False, 'DOCX архиві зақымдалған.'
     return True, "OK"
 
 
@@ -153,4 +166,5 @@ def sanitize_text(text: str, limit: int = 50_000) -> str:
 def safe_filename(name: str) -> str:
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).name)
     return f"{secrets.token_hex(6)}_{base}"
+
 
