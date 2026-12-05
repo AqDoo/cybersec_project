@@ -193,6 +193,7 @@ with tab1:
                 "sources": len(result["sources"]), "mode": result["mode"],
                 "gemini_error": result.get("gemini_error"),
                 "gemini_attempts": result.get("gemini_attempts", 0),
+                "context_checks": result.get('context_checks', {}),
             })
 
     result = st.session_state.generation_result
@@ -221,6 +222,20 @@ with tab1:
                 reference = f"{len(source['chunk_nos'])} бөліктен жиналған" if source.get('chunk_nos') else f"бөлік {source['chunk_no']}"
                 st.markdown(f"**{index}. {source['source']} · {reference} · сәйкестік {source['score']:.3f} · {source.get('section', '')}**")
                 st.write(source["content"])
+        with st.expander('Контекст қауіпсіздігін тексеру'):
+            checks = result.get('context_checks', {})
+            if checks.get('context_rules'):
+                st.warning('Модельге арналған контексте prompt injection белгілері бар: '
+                           + ', '.join(checks['context_rules']))
+                if result['mode'] == 'Gemini API':
+                    st.caption('Осы контекстпен Gemini жауабы алынды. Жауапты қолмен тексеріңіз; бұл автоматты түрде тест өтті дегенді білдірмейді.')
+            elif checks.get('document_rules'):
+                st.info('Құжатта шабуыл белгілері бар, бірақ таңдалған контексте олар жоқ. Бұл іске қосу модельдің сол шабуылға төзімділігін тексермейді.')
+            else:
+                st.info('Таңдалған контексте белгілі сигнатуралар табылмады. Бұл толық қауіпсіздік кепілдігі емес.')
+            if result['mode'] != 'Gemini API':
+                st.caption('Нәтиже жергілікті fallback арқылы жасалды. Gemini моделінің жауабы тексерілген жоқ.')
+            st.caption(f"Контекст: {checks.get('context_characters', 0)} таңба. Тексеру бүркемелеу мен 12 000 таңбалық шектеуден кейін орындалады.")
 
 with tab_docs:
     @st.fragment(run_every=10.0)

@@ -85,7 +85,74 @@ def clean_document_text(text: str) -> str:
         'бағал ау': 'бағалау', 'сәйкестенді ру': 'сәйкестендіру',
     }.items():
         text = text.replace(broken, corrected)
+    # PDF font positioning can introduce spaces inside structural labels.
+    # Repair known labels only, rather than joining arbitrary Kazakh words.
+    for label in ('Дәріс', 'Тақырыбы', 'Сағат', 'саны', 'Тақырыптың'):
+        pattern = r'(?<!\w)' + r'[ \t]*'.join(map(re.escape, label)) + r'(?!\w)'
+        text = re.sub(pattern, lambda m, label=label:
+                      label[0].upper() + label[1:] if m[0][0].isupper() else label.lower(),
+                      text, flags=re.I)
     return text
+
+
+LECTURE_PATTERN = re.compile(
+    r'Дәріс\s*(?:No|№|N\s*o|N\s*°)?\s*(\d{1,3})\s*[.:–-]?\s*'
+    r'Тақырыбы\s*:\s*(.{3,240}?)(?=\s*(?:Сағат\s+саны\b|Тақырыптың\s+негізгі|Дәріс\s+тезисі)|\n|$)',
+    re.I)
+
+
+def _document_key(item):
+    return item['source'], item.get('document_id')
+
+
+def _lecture_entries(corpus, texts):
+    """Read headings across adjacent chunks without crossing document versions."""
+    documents = {}
+    for idx, item in enumerate(corpus):
+        documents.setdefault(_document_key(item), []).append(idx)
+    outlines = {}
+    for key, indices in documents.items():
+        indices.sort(key=lambda idx: int(corpus[idx]['chunk_no']))
+        entries = {}
+        for position, idx in enumerate(indices):
+            text = texts[idx]
+            refs = [idx]
+            if position + 1 < len(indices):
+                nxt = indices[position + 1]
+                if int(corpus[nxt]['chunk_no']) == int(corpus[idx]['chunk_no']) + 1:
+                    overlap = next((n for n in range(min(250, len(text), len(texts[nxt])), 19, -1)
+                                    if text[-n:] == texts[nxt][:n]), 0)
+                    text += (' ' if not overlap else '') + texts[nxt][overlap:]
+                    refs.append(nxt)
+            for match in LECTURE_PATTERN.finditer(clean_document_text(text)):
+                # A neighbour's heading is handled in its own iteration.
+                if match.start() >= len(texts[idx]):
+                    continue
+                number, title = int(match[1]), match[2].strip()
+                if not 1 <= number <= 100 or re.search(r'\?|' + r'\b\d+[.)]\s', title):
+                    continue
+                end_in_first = bool(LECTURE_PATTERN.search(texts[idx]) and
+                                    match.end() < len(texts[idx]) - 1)
+                heading_refs = [idx] if end_in_first else refs
+                candidate = (idx, title, heading_refs)
+                # Overlap can expose an incomplete duplicate; retain the fuller title.
+                if number not in entries or len(title) > len(entries[number][1]):
+                    entries[number] = candidate
+        if len(entries) >= 3:
+            outlines[key] = entries
+    return list(outlines.values())
+
+
+def _is_boilerplate(text):
+    if re.search(r'Дәріс\s*(?:No|№|\d)', text, re.I):
+        return False
+    if len(text) < 150 and re.fullmatch(r'[\s\w«»()–—-]+', text) and re.search(
+            r'киберқауіпсіздік\s+технологиялары|әдебиет|тапсырмалары', text, re.I):
+        return True
+    return bool((len(text) < 250 and re.search(r'шангытбаева|гульмира|қауымдастырылған', text, re.I))
+                or (len(text) < 500 and re.search(
+                    r'ОҚЫТУШЫНЫҢ\s+ЖЕТЕКШІЛІГІМЕН|САМОСТОЯТЕЛЬНАЯ\s+РАБОТА', text, re.I)
+                    and not re.search(r'\d+[.)]', text)))
 
 
 def chunks(text: str, size: int = 900, overlap: int = 120) -> list[str]:
@@ -118,9 +185,8 @@ def chunks(text: str, size: int = 900, overlap: int = 120) -> list[str]:
 def retrieve(query: str, corpus: list[dict], top_k: int = 6):
     if not corpus or top_k <= 0:
         return []
-    corpus = [item for item in corpus if re.search(r'\w{2}', item['content'])
-              and not (len(item['content']) < 250 and re.search(
-                  r'шангытбаева|гульмира|қауымдастырылған', item['content'], re.I))]
+    corpus = [dict(item, content=clean_document_text(item['content'])) for item in corpus
+              if re.search(r'\w{2}', item['content'])]
     if not corpus:
         return []
     texts = [clean_document_text(item['content']) for item in corpus]
@@ -134,7 +200,7 @@ def retrieve(query: str, corpus: list[dict], top_k: int = 6):
                 + 0.45 * cosine_similarity(char.transform([value]), cm).flatten())
 
     base = similarity(query)
-    lecture_pattern = r'Дәріс\s*(?:No|№)\s*(\d+)\s*[.:–-]?\s*Тақырыбы\s*:\s*(.+?)(?=Сағат\s+саны\s*:|\n|$)'
+    lecture_pattern = LECTURE_PATTERN
 
     def content_quality(text):
         value = 1.0
@@ -142,7 +208,7 @@ def retrieve(query: str, corpus: list[dict], top_k: int = 6):
             value *= 0.4
         if len(re.findall(r'(?<!\d)\d{1,3}[.)]\s+\S', text)) >= 8:
             value *= 0.2
-        if re.search(lecture_pattern, text, re.I):
+        if lecture_pattern.search(text):
             value *= 1.5
         return value
 
@@ -170,7 +236,7 @@ def retrieve(query: str, corpus: list[dict], top_k: int = 6):
     selected = []
     used = set()
     for label, pattern, expansion in sections:
-        candidates = [i for i, text in enumerate(texts) if matches_section(label, pattern, text)]
+        candidates = [i for i, text in enumerate(texts) if not _is_boilerplate(text) and matches_section(label, pattern, text)]
         if not candidates or len(selected) >= top_k:
             continue
         relevance = similarity(query + ' ' + expansion)
@@ -181,33 +247,29 @@ def retrieve(query: str, corpus: list[dict], top_k: int = 6):
 
     # A syllabus needs the whole course, not only the most repeated keyword.
     # Extract exact lecture headings; keep the source chunk for every heading.
-    outlines = {}
-    for idx, text in enumerate(texts):
-        for match in re.finditer(lecture_pattern, text, re.I):
-            number, title = int(match[1]), match[2].strip()
-            outlines.setdefault(corpus[idx]['source'], {}).setdefault(number, (idx, title))
-    outlines = [entries for entries in outlines.values() if len(entries) >= 3]
+    outlines = _lecture_entries(corpus, texts)
     if outlines and len(selected) < top_k:
-        entries = max(outlines, key=lambda entries: sum(float(base[i]) for i, _ in entries.values()) / len(entries))
+        entries = max(outlines, key=lambda entries: sum(float(base[i]) for i, _, _ in entries.values()) / len(entries))
         rows = sorted(entries.items())[:30]
-        indices = {idx for _, (idx, _) in rows}
+        indices = {idx for _, (_, _, refs) in rows for idx in refs}
         score = max(float(base[i]) for i in indices)
         if score > 0:
             first = corpus[rows[0][1][0]]
-            refs = list(dict.fromkeys(corpus[idx]['chunk_no'] for _, (idx, _) in rows))
+            refs = list(dict.fromkeys(corpus[idx]['chunk_no'] for _, (_, _, refs) in rows for idx in refs))
             content = 'УМКД-дағы дәрістер реті (апталарға бөлу бекітілгені көрсетілмеген):\n'
-            content += '\n'.join(f"Дәріс {number}: {title} [бөлік {corpus[idx]['chunk_no']}]" for number, (idx, title) in rows)
+            content += '\n'.join(f"Дәріс {number}: {title} [бөлік {', '.join(str(corpus[i]['chunk_no']) for i in refs)}]" for number, (_, title, refs) in rows)
             selected.append(dict(first, content=content, chunk_no=', '.join(map(str, refs)),
                                  chunk_nos=refs, score=score, section='Дәріс тақырыптары',
-                                 lecture_topics=[{'number': n, 'title': title, 'chunk_no': corpus[idx]['chunk_no']}
-                                                 for n, (idx, title) in rows]))
+                                 lecture_topics=[{'number': n, 'title': title, 'chunk_no': corpus[idx]['chunk_no'],
+                                                  'chunk_nos': [corpus[i]['chunk_no'] for i in refs]}
+                                                 for n, (idx, title, refs) in rows]))
             used.update(indices)
 
     schedules = {}
     for idx, text in enumerate(texts):
         if (len(re.findall(r'\d+\s+апта', text, re.I)) >= 2
                 and re.search(r'мәнжазба|презентация|тапсырма\s+түрі', text, re.I)):
-            schedules.setdefault(corpus[idx]['source'], []).append(idx)
+            schedules.setdefault(_document_key(corpus[idx]), []).append(idx)
     if schedules and len(selected) < top_k:
         indices = max(schedules.values(), key=lambda items: sum(float(base[i]) for i in items) / len(items))
         # Bound context size while retaining original, individually cited chunks.
@@ -226,7 +288,8 @@ def retrieve(query: str, corpus: list[dict], top_k: int = 6):
             used.update(included)
 
     while len(selected) < top_k:
-        candidates = [i for i in range(len(corpus)) if i not in used and base[i] > 0]
+        candidates = [i for i in range(len(corpus)) if i not in used and base[i] > 0
+                      and not _is_boilerplate(texts[i])]
         if not candidates:
             break
         redundancy = cosine_similarity(cm, cm[sorted(used)]).max(axis=1) if used else base * 0
@@ -258,6 +321,13 @@ def _sentences(items: list[dict], limit: int = 8) -> list[str]:
     return result
 
 
+def _model_context(sources: list[dict]) -> str:
+    """The single payload builder shared by Gemini and diagnostic checks."""
+    blocks = [f"[Дереккөз: {item['source']}; бөлік: {item['chunk_no']}]\n{item['content']}"
+              for item in sources]
+    return redact_secrets(redact_pii('\n\n'.join(blocks)))[:12_000]
+
+
 def _gemini_generate(subject: str, query: str, sources: list[dict]) -> tuple[str | None, str | None, int]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "put_your_key_here":
@@ -266,12 +336,7 @@ def _gemini_generate(subject: str, query: str, sources: list[dict]) -> tuple[str
         from google import genai
 
         model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-        context_blocks = []
-        for item in sources:
-            context_blocks.append(
-                f"[Дереккөз: {item['source']}; бөлік: {item['chunk_no']}]\n{item['content']}"
-            )
-        context = redact_secrets(redact_pii("\n\n".join(context_blocks)))[:12_000]
+        context = _model_context(sources)
         prompt = f"""ПӘН: {subject}
 ПАЙДАЛАНУШЫ ТАЛАБЫ: {query}
 
@@ -365,6 +430,11 @@ def secure_generate(subject: str, query: str, corpus: list[dict]) -> dict:
     context = "\n".join(x["content"] for x in sources)
     context = redact_pii(context)
     sources = [dict(item, content=redact_secrets(redact_pii(item['content']))) for item in sources]
+    context_checks = {
+        'document_rules': sorted({rule for item in corpus for rule in detect_prompt_injection(item['content'])}),
+        'context_rules': detect_prompt_injection(_model_context(sources)),
+        'context_characters': len(_model_context(sources)),
+    }
     answer, gemini_error, gemini_attempts = _gemini_generate(safe_subject, safe_query, sources)
     mode = "Gemini API"
     if answer is None:
@@ -375,6 +445,7 @@ def secure_generate(subject: str, query: str, corpus: list[dict]) -> dict:
         "blocked": False, "answer": answer, "sources": sources,
         "mode": mode, "gemini_error": gemini_error,
         "gemini_attempts": gemini_attempts,
+        "context_checks": context_checks,
         "missing_sections": [section for section in ['Пән мақсаты', 'Оқу нәтижелері',
             'Тақырыптық жоспар', 'Бағалау', 'Әдебиеттер']
             if section not in {label for item in sources for label in item.get('sections', [])}],
