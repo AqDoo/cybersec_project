@@ -85,6 +85,9 @@ def clean_document_text(text: str) -> str:
         'бағал ау': 'бағалау', 'сәйкестенді ру': 'сәйкестендіру',
     }.items():
         text = text.replace(broken, corrected)
+    # This PDF sometimes splits the known word "қойылатын" into two tokens.
+    # Join only this bounded word, preserving case and real word boundaries.
+    text = re.sub(r'(?<!\w)(қойыла)[ \t]+(тын)(?!\w)', r'\1\2', text, flags=re.I)
     # PDF font positioning can introduce spaces inside structural labels.
     # Repair known labels only, rather than joining arbitrary Kazakh words.
     for label in ('Дәріс', 'Тақырыбы', 'Сағат', 'саны', 'Тақырыптың'):
@@ -450,5 +453,6 @@ def secure_generate(subject: str, query: str, corpus: list[dict]) -> dict:
             'Тақырыптық жоспар', 'Бағалау', 'Әдебиеттер']
             if section not in {label for item in sources for label in item.get('sections', [])}],
     }
+
 
 

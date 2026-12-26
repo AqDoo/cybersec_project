@@ -18,10 +18,13 @@ def item(number, content, document_id=None):
 
 
 def test_legacy_headings_split_across_chunks_and_spaced_labels():
+    assert rag.clean_document_text('ҚОЙЫЛА\tТЫН талаптар') == 'ҚОЙЫЛАТЫН талаптар'
+    assert rag.clean_document_text('қойыла тындар') == 'қойыла тындар'
+    assert rag.clean_document_text('қойыла\nтын') == 'қойыла\nтын'
     corpus = [
         item(10, 'Дәріс No1 Тақырыбы: Ақпараттық қауіпсіздік Сағат саны:1 Жоспар.'),
         item(11, 'Алдыңғы дәрістің соңы. Дә ріс No'),
-        item(12, '9 Тақы рыбы: Ақпаратты қорғау жүйелеріне қойылатын талаптар Саға т са ны:1 Жоспар.'),
+        item(12, '9 Тақы рыбы: Ақпаратты қорғау жүйелеріне қойыла тын талаптар Саға т са ны:1 Жоспар.'),
         item(13, 'Дәріс No12 Тақырыбы: Ақпараттық өзара әрекеттесу мәселесі Саға т саны:1 Тақырыптың негізгі сұрақтары: 1. Триггер.'),
     ]
     outline = next(x for x in rag.retrieve('Ақпараттық қауіпсіздік силлабус', corpus)
@@ -110,7 +113,12 @@ def test_real_pdf_review_to_teacher_generation(tmp_path, monkeypatch, name, atta
     monkeypatch.setattr(db, 'DB_PATH', tmp_path / 'workflow.db')
     monkeypatch.setenv('GEMINI_API_KEY', '')
     db.init_db()
-    data = (Path(fixture_dir) / name).read_bytes()
+    pdf_path = Path(fixture_dir) / name
+    assert pdf_path.is_file(), (
+        f'PDF fixture not found: {pdf_path}. '
+        'Check the exact filename in UMKD_FIXTURE_DIR, including (2)(1) and .pdf.'
+    )
+    data = pdf_path.read_bytes()
     assert validate_upload(name, len(data), data, max_mb=20)[0]
     text = rag.extract_text(name, data)
     analysis = analyze_prompt_injection(text)
@@ -142,3 +150,4 @@ def test_real_pdf_review_to_teacher_generation(tmp_path, monkeypatch, name, atta
     assert topics[12] == 'Ақпараттық өзара әрекеттесу мәселесі'
     assert bool(result['context_checks']['document_rules']) == attacked
     assert 'Контекст қауіпсіздігін тексеру' in [x.label for x in teacher.expander]
+
