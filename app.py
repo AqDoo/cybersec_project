@@ -12,7 +12,8 @@ from database import (authenticate, audit, init_db, recent_audit, save_chunks,
                       pending_quarantine, review_quarantine, quarantine_file,
                       login_status, record_login, reserve_generation,
                       index_document, my_documents, available_documents, load_chunks_for_user)
-from rag import extract_text, chunks, secure_generate, classify_document_security
+from rag import extract_text, extract_document, chunks, secure_generate, classify_document_security
+from pdf_ocr import ocr_status
 from security import (detect_prompt_injection, analyze_prompt_injection,
                       redact_pii, redact_secrets, safe_filename, validate_upload)
 
@@ -90,6 +91,11 @@ if gemini_ready:
     st.sidebar.info(f"LLM: Gemini API · {os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')}")
 else:
     st.sidebar.warning("LLM: жергілікті fallback (.env кілті жоқ)")
+ocr_ready = ocr_status()['ready']
+if ocr_ready:
+    st.sidebar.caption('OCR: дайын (қазақша, орысша, ағылшынша)')
+else:
+    st.sidebar.warning('OCR: бапталмаған. Скан PDF үшін python setup_ocr.py орындаңыз.')
 if st.sidebar.button("Шығу"):
     audit(user["username"], "LOGOUT", "SUCCESS")
     st.session_state.user = None
@@ -109,16 +115,27 @@ with tab1:
                 st.error(message)
             else:
                 try:
-                    text = extract_text(upload.name, data)
+                    progress = st.progress(0.0, text='Құжат мәтіні оқылып жатыр...')
+                    def extraction_progress(done, total, page):
+                        progress.progress(done / max(total, 1), text=f'OCR: {page}-бет, {done}/{total} скан бет оқылды')
+                    extraction = extract_document(upload.name, data, on_progress=extraction_progress)
+                    progress.empty()
+                    text = extraction['text']
                     if not text.strip():
-                        raise ValueError('Мәтін табылмады. Скан PDF үшін мәтіндік нұсқа қажет.')
+                        raise ValueError('Құжаттан оқылатын мәтін табылмады.')
                     if len(text) > 2_000_000:
                         raise ValueError('Құжат мәтіні 2 000 000 таңбадан асады.')
                 except Exception as exc:
-                    reason = redact_secrets(str(exc))[:200]
+                    reason = redact_secrets(str(exc))[:400]
                     audit(user['username'], 'UPLOAD', 'BLOCKED', {'file': upload.name, 'reason': reason})
                     st.error('Құжатты оқу мүмкін болмады. ' + reason)
                     st.stop()
+                extraction_info = {key: extraction[key] for key in ('pages_total', 'ocr_pages', 'blank_pages')}
+                if extraction['pages_total'] is not None:
+                    st.info(f"PDF: {extraction['pages_total']} бет. OCR арқылы оқылғаны: {len(extraction['ocr_pages'])} бет.")
+                    if extraction['ocr_pages']:
+                        st.caption('OCR беттері: ' + ', '.join(map(str, extraction['ocr_pages'])))
+                        st.warning('OCR мәтінді суреттен таниды. Кестелердегі сандар мен формулаларды түпнұсқамен салыстырып тексеріңіз.')
                 analysis = analyze_prompt_injection(text)
                 ai_review = None
                 if analysis["level"] == "MEDIUM":
@@ -139,6 +156,7 @@ with tab1:
                         "file": upload.name, "risk_score": analysis["score"],
                         "risk_level": analysis["level"], "quarantine_id": item_id,
                         "ai_review": ai_review,
+                        "extraction": extraction_info,
                     })
                     st.error(
                         f"Құжат карантинге жіберілді: қауіп деңгейі {analysis['level']}, "
@@ -147,7 +165,7 @@ with tab1:
                     st.caption("; ".join(analysis["reasons"]))
                 else:
                     registered = index_document(upload.name, text, analysis, user['username'])
-                    audit(user["username"], "UPLOAD", "SUCCESS", {"file": upload.name, "chunks": registered['chunks'], 'document_id': registered['id']})
+                    audit(user["username"], "UPLOAD", "SUCCESS", {"file": upload.name, "chunks": registered['chunks'], 'document_id': registered['id'], 'extraction': extraction_info})
                     st.success(f"Құжат тексеріліп, RAG базасына қосылды: {registered['chunks']} бөлік. ID {registered['id']}.")
                     st.caption('Мәртебесі «Менің құжаттарым» бөлімінде көрсетіледі.')
     else:
@@ -208,6 +226,10 @@ with tab1:
                 st.caption(f"Себеп: {result['gemini_error']}")
         if result.get('missing_sections'):
             st.warning('Контексте толық табылмаған бөлімдер: ' + ', '.join(result['missing_sections']) + '. Нәтижені УМКД-мен салыстырып тексеріңіз.')
+        if result.get('truncated_sections'):
+            st.caption('Контекст шегіне байланысты қысқартылған үзінділер: ' + ', '.join(result['truncated_sections']))
+        if result.get('ocr_used'):
+            st.warning('Контексте OCR арқылы алынған мәтін бар. Бағалау сандары мен формулаларын бастапқы PDF-пен салыстырыңыз.')
         st.markdown(result["answer"])
         col1, col2 = st.columns(2)
         col1.download_button("Markdown жүктеу", result["answer"], "syllabus.md")
@@ -221,6 +243,8 @@ with tab1:
             for index, source in enumerate(result["sources"], 1):
                 reference = f"{len(source['chunk_nos'])} бөліктен жиналған" if source.get('chunk_nos') else f"бөлік {source['chunk_no']}"
                 st.markdown(f"**{index}. {source['source']} · {reference} · сәйкестік {source['score']:.3f} · {source.get('section', '')}**")
+                if source.get('page_nos'):
+                    st.caption('PDF беттері: ' + ', '.join(map(str, source['page_nos'])) + (' · OCR мәтіні' if source.get('ocr') else ''))
                 st.write(source["content"])
         with st.expander('Контекст қауіпсіздігін тексеру'):
             checks = result.get('context_checks', {})
@@ -346,6 +370,7 @@ with tab3:
                             })
                             st.warning("Құжат қабылданбады, карантиндегі мәтін жойылды.")
                             st.rerun()
+
 
 
 

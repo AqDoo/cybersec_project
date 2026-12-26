@@ -150,4 +150,12 @@ def test_real_pdf_review_to_teacher_generation(tmp_path, monkeypatch, name, atta
     assert topics[12] == 'Ақпараттық өзара әрекеттесу мәселесі'
     assert bool(result['context_checks']['document_rules']) == attacked
     assert 'Контекст қауіпсіздігін тексеру' in [x.label for x in teacher.expander]
+    assert not {'Пән мақсаты', 'Оқу нәтижелері', 'Бағалау'} & set(result['missing_sections'])
+    assert result['ocr_used']
+    grading = next(x for x in result['sources'] if x['section'] == 'Бағалау')
+    assert {7, 8} <= set(grading['page_nos'])
+    assert '0,6' in grading['content'] and '0,4' in grading['content']
+    assert '0,6' in rag._model_context(result['sources'])
+    assert '0,4' in rag._model_context(result['sources'])
+    assert '0,6' in result['answer'] and '0,4' in result['answer']
 
