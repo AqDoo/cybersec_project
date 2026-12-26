@@ -39,7 +39,7 @@ def _image_coverage(page):
     return max((rect.get_area() / area for rect in rectangles), default=0)
 
 
-def _ocr_page(page, folder, dpi=250, bibliography_layout=None):
+def _ocr_page(page, folder, dpi=300, bibliography_layout=None):
     import pymupdf
     zoom = min(dpi / 72, (MAX_PIXELS / max(1, page.rect.get_area())) ** 0.5)
     image = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
@@ -98,6 +98,7 @@ def read_pdf(data, on_progress=None):
                         if result.get('columns'):
                             from bibliography import column_markup
                             recognized = result.get('prefix', '') + '\n' + column_markup(index + 1, result['columns'])
+                            security_texts[index] += '\n' + recognized
                     else:
                         recognized, layout = result, None
                         security_texts[index] += '\n' + recognized
@@ -127,8 +128,8 @@ def _worker(image_path, text_path, folder, layout_json='null'):
     import pymupdf
     from bibliography import RESOURCE_HEADING, table_columns
     image = pymupdf.Pixmap(image_path)
-    def recognize(pixmap, sort=True):
-        payload = pixmap.pdfocr_tobytes(language='+'.join(LANGUAGES), tessdata=folder)
+    def recognize(pixmap, sort=True, languages=LANGUAGES):
+        payload = pixmap.pdfocr_tobytes(language='+'.join(languages), tessdata=folder)
         with pymupdf.open(stream=payload, filetype='pdf') as document:
             return document[0].get_text(sort=sort)
     text = recognize(image)
@@ -141,10 +142,22 @@ def _worker(image_path, text_path, folder, layout_json='null'):
         if detected:
             layout, crops = detected
             columns = []
+            security_passes = [text]
             for number, crop in crops:
                 pixmap = pymupdf.Pixmap(pymupdf.csRGB, crop.width, crop.height, crop.tobytes(), False)
-                columns.append({'column': number, 'text': recognize(pixmap, sort=False)})
-            result.update(layout=layout, columns=columns,
+                initial = recognize(pixmap, sort=False)
+                letters = re.findall(r'[A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]', initial)
+                kazakh = len(re.findall(r'[ӘәҒғҚқҢңӨөҰұҮүҺһІі]', initial))
+                cyrillic = len(re.findall(r'[А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]', initial))
+                # Choose a second recognition pass from this physical column's script.
+                # Russian/English references should not acquire Kazakh lookalikes.
+                recognized = initial
+                if len(letters) >= 30 and kazakh / len(letters) < .015:
+                    languages = ('eng',) if cyrillic / len(letters) < .15 else ('rus', 'eng')
+                    recognized = recognize(pixmap, sort=False, languages=languages)
+                security_passes.extend((initial, recognized))
+                columns.append({'column': number, 'text': recognized})
+            result.update(raw_text='\n'.join(security_passes), layout=layout, columns=columns,
                           prefix=text[:heading.end()] if heading else '')
     Path(text_path).write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
 

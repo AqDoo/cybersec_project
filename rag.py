@@ -8,6 +8,7 @@ import time
 import unicodedata
 from pathlib import Path
 from bibliography import bibliography_records, bibliography_markdown
+from ocr_cleanup import clean_ocr_text
 from docx import Document
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -96,7 +97,7 @@ def clean_document_text(text: str) -> str:
         text = re.sub(pattern, lambda m, label=label:
                       label[0].upper() + label[1:] if m[0][0].isupper() else label.lower(),
                       text, flags=re.I)
-    return text
+    return clean_ocr_text(text)
 
 
 LECTURE_PATTERN = re.compile(
@@ -538,7 +539,7 @@ def _finalize_answer(answer, records):
         end = match.end() + following.start() if following else len(answer)
         answer = answer[:match.start()] + block + answer[end:]
     else:answer += '\n\n' + block
-    return answer
+    return clean_ocr_text(answer)
 
 
 def secure_generate(subject: str, query: str, corpus: list[dict]) -> dict:

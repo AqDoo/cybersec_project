@@ -13,6 +13,7 @@ from database import (authenticate, audit, init_db, recent_audit, save_chunks,
                       index_document, my_documents, available_documents, load_chunks_for_user)
 from rag import extract_text, extract_document, chunks, secure_generate, classify_document_security
 from pdf_ocr import ocr_status
+from pdf_preview import render_pdf_page
 from security import (detect_prompt_injection, analyze_prompt_injection,
                       redact_pii, redact_secrets, safe_filename, validate_upload)
 
@@ -333,6 +334,18 @@ with tab3:
                             stored["file_data"], stored["source"], stored["mime_type"],
                             key=f"download_quarantine_{item['id']}",
                         )
+                    if stored and stored.get('file_data') and stored['source'].lower().endswith('.pdf'):
+                        page_number = st.number_input('Түпнұсқа PDF беті', min_value=1, max_value=500,
+                                                      value=1, step=1, key=f"pdf_page_{item['id']}")
+                        if st.button('PDF бетін көрсету', key=f"preview_pdf_{item['id']}"):
+                            try:
+                                preview = render_pdf_page(bytes(stored['file_data']), int(page_number))
+                                st.image(preview['image'], caption=f"Түпнұсқа PDF: {page_number}/{preview['pages_total']}",
+                                         use_container_width=True)
+                                if not preview['has_text_layer']:
+                                    st.caption('Бұл бетте іздеуге жеткілікті мәтіндік қабат жоқ. Бетті көрсету OCR-ға тәуелді емес; скан мәтінін іздеу үшін OCR қолданылады.')
+                            except ValueError as exc:
+                                st.error(str(exc))
                     comment = st.text_area('Teacher үшін түсініктеме', max_chars=1000,
                                            key=f"review_comment_{item['id']}")
                     approve_col, reject_col = st.columns(2)

@@ -165,3 +165,13 @@ def test_real_pdf_review_to_teacher_generation(tmp_path, monkeypatch, name, atta
     assert 'Alimseitova' not in first_book['text'] and 'Афина' not in first_book['text']
     assert 'ПОӘК-тен таңдалған оқу нәтижелері' in result['answer']
     assert '[BIB_COLUMN' not in result['answer'].split('## Пайдаланылған дереккөздер')[-1]
+
+    from bibliography import bibliography_records
+    entries = bibliography_records([dict(source=name, document_id=1, section='Әдебиеттер', content=text)], limit=100)
+    place = next(entry for entry in entries if 'Место и функции' in entry['text'])
+    personnel = next(entry for entry in entries if 'Требования к персоналу' in entry['text'])
+    assert 'Требования к персоналу' not in place['text'] and 'Место и функции' not in personnel['text']
+    assert place['pages'] == [9] and personnel['pages'] == [9]
+    assert any('Петросюк' in entry['text'] for entry in entries)
+    assert all('Кі05' not in entry['text'] for entry in entries)
+    assert all('КУРСТЫҢ САЯСАТЫ' not in entry['text'].upper() for entry in entries)
