@@ -159,3 +159,9 @@ def test_real_pdf_review_to_teacher_generation(tmp_path, monkeypatch, name, atta
     assert '0,4' in rag._model_context(result['sources'])
     assert '0,6' in result['answer'] and '0,4' in result['answer']
 
+    assert result['bibliography_entries'], 'Real bibliography columns must be preserved'
+    first_book = next(entry for entry in result['bibliography_entries'] if 'Big Data' in entry['text'])
+    assert 'Petrenko' in first_book['text']
+    assert 'Alimseitova' not in first_book['text'] and 'Афина' not in first_book['text']
+    assert 'ПОӘК-тен таңдалған оқу нәтижелері' in result['answer']
+    assert '[BIB_COLUMN' not in result['answer'].split('## Пайдаланылған дереккөздер')[-1]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 from collections import Counter
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ def _image_coverage(page):
     return max((rect.get_area() / area for rect in rectangles), default=0)
 
 
-def _ocr_page(page, folder, dpi=250):
+def _ocr_page(page, folder, dpi=250, bibliography_layout=None):
     import pymupdf
     zoom = min(dpi / 72, (MAX_PIXELS / max(1, page.rect.get_area())) ** 0.5)
     image = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
@@ -49,14 +50,14 @@ def _ocr_page(page, folder, dpi=250):
         try:
             subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), '--worker',
-                 str(image_path), str(text_path), str(folder)],
+                 str(image_path), str(text_path), str(folder), json.dumps(bibliography_layout)],
                 check=True, timeout=45, capture_output=True,
             )
         except subprocess.TimeoutExpired as exc:
             raise ValueError('OCR уақыты аяқталды (бір бетке 45 секунд).') from exc
         except subprocess.CalledProcessError as exc:
             raise ValueError('OCR қозғалтқышы бетті оқи алмады. python setup_ocr.py арқылы баптауды тексеріңіз.') from exc
-        return text_path.read_text(encoding='utf-8')
+        return json.loads(text_path.read_text(encoding='utf-8'))
 
 
 def read_pdf(data, on_progress=None):
@@ -65,6 +66,8 @@ def read_pdf(data, on_progress=None):
         raise ValueError(f'PDF {MAX_PAGES} беттен аспауы тиіс.')
     texts = [page.extract_text() or '' for page in reader.pages]
     candidates = [i for i, text in enumerate(texts) if len(re.findall(r'\w', text)) < 80]
+    security_texts = list(texts)
+    layout, previous_index = None, -2
     ocr_pages = []
     blank_pages = []
     if candidates:
@@ -84,7 +87,20 @@ def read_pdf(data, on_progress=None):
                 for done, index in enumerate(ocr_pages, 1):
                     if on_progress:
                         on_progress(done - 1, len(ocr_pages), index + 1)
-                    recognized = _ocr_page(document[index], tessdata_dir())
+                    if index != previous_index + 1:layout = None
+                    result = (_ocr_page(document[index], tessdata_dir(), bibliography_layout=layout)
+                              if layout else _ocr_page(document[index], tessdata_dir()))
+                    previous_index = index
+                    if isinstance(result, dict):
+                        recognized = result['text']
+                        layout = result.get('layout')
+                        security_texts[index] += '\n' + result.get('raw_text', recognized)
+                        if result.get('columns'):
+                            from bibliography import column_markup
+                            recognized = result.get('prefix', '') + '\n' + column_markup(index + 1, result['columns'])
+                    else:
+                        recognized, layout = result, None
+                        security_texts[index] += '\n' + recognized
                     if len(re.findall(r'\w', recognized)) < 10:
                         raise ValueError(f'{index + 1}-беттен OCR мәтін ала алмады. Анығырақ скан не мәтіндік нұсқа қажет.')
                     # Preserve any native text too: an image must not hide a native instruction.
@@ -103,20 +119,37 @@ def read_pdf(data, on_progress=None):
         '\n'.join(line for line in text.splitlines() if line.strip() not in repeated)
         for i, text in enumerate(texts) if text.strip()
     )
-    return {'text': content, 'pages_total': len(texts), 'ocr_pages': sorted(ocr_numbers),
+    return {'text': content, 'security_text': '\n\n'.join(security_texts), 'pages_total': len(texts), 'ocr_pages': sorted(ocr_numbers),
             'blank_pages': blank_pages}
 
 
-def _worker(image_path, text_path, folder):
+def _worker(image_path, text_path, folder, layout_json='null'):
     import pymupdf
+    from bibliography import RESOURCE_HEADING, table_columns
     image = pymupdf.Pixmap(image_path)
-    payload = image.pdfocr_tobytes(language='+'.join(LANGUAGES), tessdata=folder)
-    with pymupdf.open(stream=payload, filetype='pdf') as document:
-        text = document[0].get_text(sort=True)
-    Path(text_path).write_text(text, encoding='utf-8')
+    def recognize(pixmap, sort=True):
+        payload = pixmap.pdfocr_tobytes(language='+'.join(LANGUAGES), tessdata=folder)
+        with pymupdf.open(stream=payload, filetype='pdf') as document:
+            return document[0].get_text(sort=sort)
+    text = recognize(image)
+    result = {'text': text, 'raw_text': text}
+    previous = json.loads(layout_json)
+    heading = RESOURCE_HEADING.search(text)
+    appendix = re.search(r'қосымша|бағалау\s+критерий|бағалау\s+шкаласы', text[:800], re.I)
+    if heading or (previous and not appendix):
+        detected = table_columns(image, previous if not heading else None)
+        if detected:
+            layout, crops = detected
+            columns = []
+            for number, crop in crops:
+                pixmap = pymupdf.Pixmap(pymupdf.csRGB, crop.width, crop.height, crop.tobytes(), False)
+                columns.append({'column': number, 'text': recognize(pixmap, sort=False)})
+            result.update(layout=layout, columns=columns,
+                          prefix=text[:heading.end()] if heading else '')
+    Path(text_path).write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 5 or sys.argv[1] != '--worker':
+    if len(sys.argv) not in (5, 6) or sys.argv[1] != '--worker':
         raise SystemExit('Internal OCR worker. Configure OCR with: python setup_ocr.py')
     _worker(*sys.argv[2:])

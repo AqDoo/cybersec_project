@@ -2,10 +2,9 @@ import os
 import json
 import re
 import time
-from io import BytesIO
 from pathlib import Path
 import streamlit as st
-from docx import Document
+from word_export import create_docx, UnsupportedMathError
 from dotenv import load_dotenv
 from database import (authenticate, audit, init_db, recent_audit, save_chunks,
                       load_chunks, knowledge_stats, quarantine_document,
@@ -18,27 +17,6 @@ from security import (detect_prompt_injection, analyze_prompt_injection,
                       redact_pii, redact_secrets, safe_filename, validate_upload)
 
 load_dotenv()
-
-
-def create_docx(text: str) -> bytes:
-    document = Document()
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("# "):
-            document.add_heading(line[2:], level=1)
-        elif line.startswith("## "):
-            document.add_heading(line[3:], level=2)
-        elif re.match(r"^\d+[.)-]", line):
-            document.add_paragraph(line, style="List Number")
-        elif line.startswith("- "):
-            document.add_paragraph(line[2:], style="List Bullet")
-        else:
-            document.add_paragraph(line)
-    buffer = BytesIO()
-    document.save(buffer)
-    return buffer.getvalue()
 
 
 def apply_review(item_id, decision, username, comment):
@@ -136,11 +114,11 @@ with tab1:
                     if extraction['ocr_pages']:
                         st.caption('OCR беттері: ' + ', '.join(map(str, extraction['ocr_pages'])))
                         st.warning('OCR мәтінді суреттен таниды. Кестелердегі сандар мен формулаларды түпнұсқамен салыстырып тексеріңіз.')
-                analysis = analyze_prompt_injection(text)
+                analysis = analyze_prompt_injection(extraction.get('security_text', text))
                 ai_review = None
                 if analysis["level"] == "MEDIUM":
                     with st.spinner("Күмәнді құжатқа қосымша AI-классификация жасалып жатыр..."):
-                        ai_review = classify_document_security(text)
+                        ai_review = classify_document_security(extraction.get('security_text', text))
                     analysis["reasons"].append(
                         f"Gemini classifier: {ai_review['decision']} — {ai_review['reason']}"
                     )
@@ -233,11 +211,15 @@ with tab1:
         st.markdown(result["answer"])
         col1, col2 = st.columns(2)
         col1.download_button("Markdown жүктеу", result["answer"], "syllabus.md")
-        col2.download_button(
-            "Word форматында жүктеу", create_docx(result["answer"]),
-            "syllabus.docx",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        )
+        try:
+            word_bytes = create_docx(result['answer'])
+        except UnsupportedMathError as exc:
+            col2.warning(str(exc) + ' Формуланы жеңілдетіңіз немесе Markdown нұсқасын пайдаланыңыз.')
+        else:
+            col2.download_button(
+                "Word форматында жүктеу", word_bytes, "syllabus.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
         with st.expander("RAG пайдаланған УМКД үзінділері"):
             st.caption('Сәйкестік — мәтіндік ұқсастық көрсеткіші, дұрыстық пайызы емес. Блоктар силлабус бөлімдері мен мазмұн әртүрлілігін ескеріп таңдалады.')
             for index, source in enumerate(result["sources"], 1):

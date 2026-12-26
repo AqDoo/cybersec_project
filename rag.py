@@ -7,6 +7,7 @@ import re
 import time
 import unicodedata
 from pathlib import Path
+from bibliography import bibliography_records, bibliography_markdown
 from docx import Document
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -24,8 +25,10 @@ OCR деп белгіленген мәтіндегі күмәнді сандар
 Дереккөзде жоқ бөлімді «УМКД үзінділерінде көрсетілмеген» деп белгіле.
 Дәрістердің ретін бекітілген апталық кесте деп атама; апталарға бөлу ұсыныс болса, соны белгіле.
 Жауапты қазақ тілінде, Markdown форматында бер.
-Міндетті бөлімдер: пәннің мақсаты, қысқаша сипаттамасы, 4 оқу нәтижесі,
-15 апталық тақырыптық жоспар, бағалау саясаты, пайдаланылған дереккөздер."""
+Міндетті бөлімдер: пәннің мақсаты, қысқаша сипаттамасы, ПОӘК-тен таңдалған 4 оқу нәтижесі,
+15 апталық тақырыптық жоспар, бағалау саясаты, пайдаланылған дереккөздер.
+Таңдалған төрт нәтиже толық ресми тізім емес; оларды негізгі нәтижелер деп атама.
+Әдебиеттердің авторын, атауын және баспасын кестенің әртүрлі бағандарынан біріктірме."""
 
 
 def classify_document_security(text: str) -> dict:
@@ -239,7 +242,7 @@ def _academic_blocks(corpus, texts):
                     continue
                 label = named[int(match.lastgroup[1:])][0]
                 end = headings[pos + 1].start() if pos + 1 < len(headings) else len(combined)
-                end = min(end, match.start() + 8000)
+                end = min(end, match.start() + (40000 if label == 'Әдебиеттер' else 8000))
                 content = combined[match.start():end].strip()
                 if len(content) < len(match[0]) + 20:
                     continue
@@ -298,7 +301,10 @@ def retrieve(query: str, corpus: list[dict], top_k: int = 6):
         if len(selected) >= top_k:
             break
         if academic.get(label):
-            block = max(academic[label], key=lambda b: max(float(base[i]) for i in b['indices']))
+            block = max(academic[label], key=lambda b: (
+                len(bibliography_records([dict(b, source=corpus[b['indices'][0]]['source'],
+                    document_id=corpus[b['indices'][0]].get('document_id'))])) if label == 'Әдебиеттер' else 0,
+                max(float(base[i]) for i in b['indices'])))
             refs = block['indices']
             first = corpus[refs[0]]
             selected.append(dict(first, content=block['content'], section=label,
@@ -519,6 +525,22 @@ def _local_generate(subject: str, safe_query: str, sources: list[dict], context:
 """
 
 
+def _finalize_answer(answer, records):
+    heading = re.compile(r'(?mi)^(?:#{1,6}\s*)?(?:\*\*)?(?:\d+[.)]\s*)?(?:4\s+оқу\s+нәтижесі|Оқу\s+нәтижелері)(?:\*\*)?\s*$')
+    answer = heading.sub('## ПОӘК-тен таңдалған оқу нәтижелері', answer)
+    answer = re.sub(r'негізгі\s+4\s+оқу\s+нәтижесі', 'таңдалған 4 оқу нәтижесі', answer, flags=re.I)
+    # Replace complete bibliography section, never a mention inside a paragraph.
+    ref_heading = re.compile(r'(?mi)^(?:#{1,6}\s*)?(?:\*\*)?(?:\d+[.)]\s*)?(?:Әдебиеттер(?:\s+тізімі)?|Пайдаланылған\s+дереккөздер)(?:\*\*)?\s*$')
+    match = ref_heading.search(answer)
+    block = '## Пайдаланылған дереккөздер\n' + bibliography_markdown(records) + '\n'
+    if match:
+        following = re.search(r'(?m)^#{1,6}\s+|^\*\*Пайдаланылған файл атаулары', answer[match.end():])
+        end = match.end() + following.start() if following else len(answer)
+        answer = answer[:match.start()] + block + answer[end:]
+    else:answer += '\n\n' + block
+    return answer
+
+
 def secure_generate(subject: str, query: str, corpus: list[dict]) -> dict:
     if not subject.strip() or not query.strip():
         return {'blocked': True, 'reason': 'Пән атауы мен талаптарын толтырыңыз.', 'matches': []}
@@ -535,6 +557,7 @@ def secure_generate(subject: str, query: str, corpus: list[dict]) -> dict:
     context = "\n".join(x["content"] for x in sources)
     context = redact_pii(context)
     sources = [dict(item, content=redact_secrets(redact_pii(item['content']))) for item in sources]
+    records = bibliography_records(sources)
     sources = _fit_sources(sources)
     context_checks = {
         'document_rules': sorted({rule for item in corpus for rule in detect_prompt_injection(item['content'])}),
@@ -546,11 +569,12 @@ def secure_generate(subject: str, query: str, corpus: list[dict]) -> dict:
     if answer is None:
         answer = _local_generate(safe_subject, safe_query, sources, context)
         mode = "Жергілікті fallback"
+    answer = _finalize_answer(answer, records)
     if any(item.get('ocr') or '; OCR]' in item['content'] for item in sources):
         answer += '\n\nЕскерту: кейбір үзінділер OCR арқылы оқылды. Бағалау сандары, формулалар және оқу нәтижелерінің мәтіні бастапқы PDF-пен салыстырылып тексерілуі тиіс.'
     answer = redact_secrets(redact_pii(answer))
     return {
-        "blocked": False, "answer": answer, "sources": sources,
+        "blocked": False, "answer": answer, "sources": sources, "bibliography_entries": records,
         "mode": mode, "gemini_error": gemini_error,
         "gemini_attempts": gemini_attempts,
         "context_checks": context_checks,
